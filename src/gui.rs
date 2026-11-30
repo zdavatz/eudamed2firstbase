@@ -2471,6 +2471,7 @@ fn run_pipeline(
     let now_str = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
     let mut converted = 0;
     let mut skipped = 0;
+    let mut discarded = 0;
     let mut convert_errors = 0;
 
     match settings.push_target {
@@ -2543,6 +2544,18 @@ fn run_pipeline(
                 }
 
                 match crate::api_detail::parse_api_detail(&json_content) {
+                    Ok(detail) if detail.is_discarded() => {
+                        // Withdrawn in EUDAMED: never convert/push, and drop a
+                        // stale converted file so no later push picks it up.
+                        let _ = std::fs::remove_file(output_dir.join(format!("{}.json", uuid)));
+                        discarded += 1;
+                        log(&format!(
+                            "  Skip {}: discarded in EUDAMED ({})",
+                            uuid,
+                            detail.discarded_date.as_deref().unwrap_or("date unknown")
+                        ));
+                        let _ = crate::version_db::upsert_version(&conn, &version_rec);
+                    }
                     Ok(detail) => {
                         // Safety net: if the Basic UDI-DI is not cached locally,
                         // fetch it on demand. Without it the converter falls back
@@ -2585,9 +2598,10 @@ fn run_pipeline(
             }
 
             log(&format!(
-                "Converted: {} new/changed, {} skipped (unchanged), {} errors -> {}",
+                "Converted: {} new/changed, {} skipped (unchanged), {} discarded in EUDAMED (not pushed), {} errors -> {}",
                 converted,
                 skipped,
+                discarded,
                 convert_errors,
                 output_dir.display()
             ));

@@ -35,7 +35,7 @@ use chrono::Local;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::BufRead;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Default directory for cached Basic UDI-DI data
 const BASIC_UDI_CACHE_DIR: &str = "eudamed_json/basic";
@@ -559,6 +559,7 @@ fn main() -> Result<()> {
             // HTML error page saved as <uuid>.json) used to vanish silently
             // behind "Converted 0".
             let unreadable = std::sync::atomic::AtomicUsize::new(0);
+            let discarded = std::sync::atomic::AtomicUsize::new(0);
             let conn = std::sync::Mutex::new(conn);
             result.need_download.par_iter().for_each(|uuid| {
                 let detail_path = detail_dir.join(format!("{}.json", uuid));
@@ -577,6 +578,28 @@ fn main() -> Result<()> {
                     Ok(d) => d,
                     Err(_) => return bad(),
                 };
+                if device.is_discarded() {
+                    // Withdrawn in EUDAMED: index the version (so it is not
+                    // re-downloaded every night) but never convert or push it,
+                    // and remove a stale converted file.
+                    let _ = std::fs::remove_file(output_dir.join(format!("{}.json", uuid)));
+                    let mut version_rec = version_db::extract_detail_versions(&json_content);
+                    version_rec.last_synced = Some(now_str.clone());
+                    let basic_path = basic_dir.join(format!("{}.json", uuid));
+                    if let Ok(budi_json) = std::fs::read_to_string(&basic_path) {
+                        version_db::merge_budi_versions(&mut version_rec, &budi_json);
+                    }
+                    if let Ok(c) = conn.lock() {
+                        let _ = version_db::upsert_version(&c, &version_rec);
+                    }
+                    discarded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!(
+                        "  Skip {}: discarded in EUDAMED ({})",
+                        uuid,
+                        device.discarded_date.as_deref().unwrap_or("date unknown")
+                    );
+                    return;
+                }
                 let basic_udi = basic_udi_cache.get(uuid);
                 let doc = transform_detail::transform_detail_document(
                     &device, &fb_config, basic_udi, uuid,
@@ -621,6 +644,13 @@ fn main() -> Result<()> {
             });
             let converted = converted.load(std::sync::atomic::Ordering::Relaxed);
             eprintln!("Converted {} devices to firstbase_json/", converted);
+            let discarded = discarded.load(std::sync::atomic::Ordering::Relaxed);
+            if discarded > 0 {
+                eprintln!(
+                    "{} device(s) discarded in EUDAMED were not converted (see `discarded`)",
+                    discarded
+                );
+            }
             let unreadable = unreadable.load(std::sync::atomic::Ordering::Relaxed);
             if unreadable > 0 {
                 eprintln!(
@@ -2221,6 +2251,94 @@ fn main() -> Result<()> {
             )?;
             Ok(())
         }
+        Some("discarded") => {
+            // discarded [--csv <out>]: every cached detail whose versionState is
+            // "discarded" (withdrawn by the manufacturer in EUDAMED), joined with
+            // listing_cache and the last Production push. Read-only. Default CSV:
+            // ~/eudamed2firstbase/log/discarded_devices_<date>.csv
+            let out = args
+                .iter()
+                .position(|a| a == "--csv")
+                .and_then(|i| args.get(i + 1))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    download::app_data_dir().join("log").join(format!(
+                        "discarded_devices_{}.csv",
+                        chrono::Utc::now().format("%Y-%m-%d")
+                    ))
+                });
+            let data_dir = download::app_data_dir();
+            let detail_dir = data_dir.join("eudamed_json").join("detail");
+            let conn = version_db::open_db(&data_dir.join("db").join("version_tracking.db"))?;
+            let mut rows: Vec<(String, String, String, String, String, String)> = Vec::new();
+            for entry in std::fs::read_dir(&detail_dir)?.filter_map(|e| e.ok()) {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let uuid = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let Ok(json) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                // Cheap pre-filter before the full parse.
+                if !json.contains("version-status.discarded") {
+                    continue;
+                }
+                let Ok(detail) = api_detail::parse_api_detail(&json) else {
+                    continue;
+                };
+                if !detail.is_discarded() {
+                    continue;
+                }
+                let (srn, gtin): (String, String) = conn
+                    .query_row(
+                        "SELECT srn, primary_di FROM listing_cache WHERE uuid = ?1",
+                        [&uuid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap_or_default();
+                let (status, pushed_at): (String, String) = conn
+                    .query_row(
+                        "SELECT status, pushed_at FROM push_log WHERE uuid = ?1 AND firstbase_env = 'Production' ORDER BY id DESC LIMIT 1",
+                        [&uuid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap_or_default();
+                rows.push((
+                    srn,
+                    gtin,
+                    uuid,
+                    detail.discarded_date.clone().unwrap_or_default(),
+                    status,
+                    pushed_at,
+                ));
+            }
+            rows.sort();
+            let mut csv =
+                String::from("srn,gtin,uuid,discarded_date,last_prod_status,last_prod_push\n");
+            for r in &rows {
+                csv.push_str(&format!(
+                    "{},{},{},{},{},{}\n",
+                    r.0, r.1, r.2, r.3, r.4, r.5
+                ));
+            }
+            if let Some(parent) = out.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&out, &csv)?;
+            let pushed = rows.iter().filter(|r| r.4 == "ACCEPTED").count();
+            println!(
+                "{} discarded device(s) in the cache, {} of them ACCEPTED in Production -> {}",
+                rows.len(),
+                pushed,
+                out.display()
+            );
+            Ok(())
+        }
         Some("outdated") => {
             // outdated [<srns.txt>] [--gtins] [--threads N]
             // Lists worklist devices whose datalake row changed since it was last
@@ -3554,6 +3672,13 @@ fn process_detail_ndjson(
         .par_iter()
         .map(|(line_num, trimmed)| {
             match api_detail::parse_api_detail(trimmed) {
+                Ok(detail) if detail.is_discarded() => Err((
+                    *line_num,
+                    format!(
+                        "discarded in EUDAMED ({}) — not converted",
+                        detail.discarded_date.as_deref().unwrap_or("date unknown")
+                    ),
+                )),
                 Ok(detail) => {
                     let uuid = detail.uuid.clone().unwrap_or_default();
                     let basic_udi = basic_udi_cache.get(&uuid);
@@ -3874,9 +3999,17 @@ fn process_eudamed_json_dir(input_dir: &Path, config: &config::Config) -> Result
                         }
                     }
                 }
-                api_detail::parse_api_detail(&json_content).map(|detail| {
+                api_detail::parse_api_detail(&json_content).and_then(|detail| {
+                    if detail.is_discarded() {
+                        return Err(anyhow::anyhow!(
+                            "discarded in EUDAMED ({}) — not converted",
+                            detail.discarded_date.as_deref().unwrap_or("date unknown")
+                        ));
+                    }
                     let basic_udi = basic_udi_cache.get(&stem);
-                    transform_detail::transform_detail_document(&detail, config, basic_udi, &stem)
+                    Ok(transform_detail::transform_detail_document(
+                        &detail, config, basic_udi, &stem,
+                    ))
                 })
             } else {
                 // Device level file (Basic UDI-DI)
@@ -4555,6 +4688,7 @@ fn reconvert_uuids_from_detail(
 
     let converted = std::sync::atomic::AtomicUsize::new(0);
     let errors = std::sync::atomic::AtomicUsize::new(0);
+    let discarded = std::sync::atomic::AtomicUsize::new(0);
 
     detail_files.par_iter().for_each(|detail_path| {
         let uuid = detail_path
@@ -4576,6 +4710,20 @@ fn reconvert_uuids_from_detail(
                 return;
             }
         };
+        if device.is_discarded() {
+            // Withdrawn in EUDAMED: never convert/push; drop a stale output and
+            // a processed/ copy so neither a scoped nor a Mode-3 push finds it.
+            let _ = std::fs::remove_file(output_dir.join(format!("{}.json", uuid)));
+            let _ =
+                std::fs::remove_file(output_dir.join("processed").join(format!("{}.json", uuid)));
+            discarded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "  Skip {}: discarded in EUDAMED ({})",
+                uuid,
+                device.discarded_date.as_deref().unwrap_or("date unknown")
+            );
+            return;
+        }
         // Safety net: fetch the Basic UDI-DI on demand when it is not cached.
         // Without it the converter emits bad defaults (globalModelNumber=GTIN,
         // no MODEL_NUMBER/globalModelDescription/EAR) that GS1 rejects with
@@ -4604,6 +4752,14 @@ fn reconvert_uuids_from_detail(
         }
         converted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     });
+
+    let discarded = discarded.load(std::sync::atomic::Ordering::Relaxed);
+    if discarded > 0 {
+        eprintln!(
+            "{} device(s) discarded in EUDAMED were not converted (see `discarded`)",
+            discarded
+        );
+    }
 
     (
         converted.load(std::sync::atomic::Ordering::Relaxed),

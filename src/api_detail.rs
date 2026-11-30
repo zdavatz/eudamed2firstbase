@@ -95,6 +95,12 @@ pub struct ApiDeviceDetail {
     pub version_number: Option<u32>,
     pub latest_version: Option<bool>,
     pub version_date: Option<String>,
+    /// `refdata.eudamed-entity-version-status.registered` / `.discarded`.
+    /// A discarded UDI-DI was withdrawn by the manufacturer in EUDAMED; the
+    /// public listing drops it, the detail endpoint keeps serving it.
+    pub version_state: Option<RefCode>,
+    /// Date the manufacturer discarded the record (only set when discarded).
+    pub discarded_date: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -383,6 +389,20 @@ pub struct LinkedUdiDiView {
 }
 
 impl ApiDeviceDetail {
+    /// True when EUDAMED marks this UDI-DI version as discarded (the
+    /// manufacturer withdrew the registration). Such a device must not be
+    /// converted or pushed: it no longer exists in EUDAMED's listing, and
+    /// pushing it creates an item in firstbase that EUDAMED does not have
+    /// (Maik, 30.11.2026: 942102849MDCCB8G shows 82 base units in firstbase
+    /// but 61 in EUDAMED — the 21 extra were discarded the day we listed them).
+    pub fn is_discarded(&self) -> bool {
+        self.version_state
+            .as_ref()
+            .and_then(|v| v.code.as_deref())
+            .map(|c| c.ends_with(".discarded"))
+            .unwrap_or(false)
+    }
+
     /// Extract the refdata suffix and normalize to uppercase with underscores
     fn extract_refdata_code(code: &str) -> String {
         code.rsplit('.')
@@ -704,5 +724,25 @@ mod clean_text_tests {
             "HD-Ultraschall Biopsienadel"
         );
         assert_eq!(super::clean_text("a\tb\nc\rd\u{1f}e"), "a\tb\nc\rd e");
+    }
+
+    #[test]
+    fn discarded_version_state_is_detected() {
+        // 50e9cfc2… (NZ-MF-000002767, Basic UDI-DI 942102849MDCCB8G): withdrawn
+        // by the manufacturer on the day we listed it, yet pushed to GS1 —
+        // firstbase showed 82 base units where EUDAMED has 61 (Maik 30.11.2026).
+        let discarded = super::parse_api_detail(
+            r#"{"uuid":"50e9cfc2-bce9-4d71-a612-239a1c8bbe89","versionNumber":1,"latestVersion":true,"versionState":{"code":"refdata.eudamed-entity-version-status.discarded"},"discardedDate":"2026-07-21"}"#,
+        )
+        .unwrap();
+        assert!(discarded.is_discarded());
+        assert_eq!(discarded.discarded_date.as_deref(), Some("2026-07-21"));
+        let registered = super::parse_api_detail(
+            r#"{"uuid":"b6a34f73-acb7-47fc-add9-b75f659bf150","versionNumber":1,"versionState":{"code":"refdata.eudamed-entity-version-status.registered"}}"#,
+        )
+        .unwrap();
+        assert!(!registered.is_discarded());
+        let no_state = super::parse_api_detail(r#"{"uuid":"x"}"#).unwrap();
+        assert!(!no_state.is_discarded());
     }
 }

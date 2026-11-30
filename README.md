@@ -831,6 +831,10 @@ Generated via `generate_screenshots_windows.py` (requires Pillow).
 - `qrcode` - QR code generation for in-GUI WhatsApp device pairing
 - `@whiskeysockets/baileys` (Node) - WhatsApp Web protocol client; runs as a subprocess in `whatsapp/`
 
+## v1.0.117 — discarded UDI-DIs are no longer converted or pushed (30.11.2026)
+
+EUDAMED keeps serving the detail of a UDI-DI the manufacturer has **discarded** (`versionState` = `refdata.eudamed-entity-version-status.discarded`, with `discardedDate`), while the public listing drops it. Until v1.0.116 the converter ignored that state, so a device listed and discarded on the same day was pushed to GS1 and stayed in firstbase although EUDAMED no longer has it (Basic UDI-DI 942102849MDCCB8G: 82 base units in firstbase vs 61 in EUDAMED). Every converter path now skips discarded devices (`Skip <uuid>: discarded in EUDAMED (<date>)`) and removes a stale `firstbase_json/<uuid>.json`; the new read-only command `discarded [--csv <out>]` lists all discarded details in the cache with their last Production push. Devices already in firstbase cannot be deleted through the API — their removal is GS1's call.
+
 ## License
 
 This project is licensed under the [GNU General Public License v3.0](LICENSE).
