@@ -37,7 +37,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::download::cached_record_ok;
+use crate::download::{cached_detail_discarded, cached_record_ok};
 use crate::listing_compare::listing_url;
 
 /// Listing page size of the URLs (same as `listing-compare`).
@@ -160,8 +160,14 @@ pub fn build(data: &Path, srns: &[String]) -> Result<Handoff> {
     {
         let mut st = db.prepare("SELECT uuid FROM listing_cache")?;
         let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        let detail_dir = data.join("eudamed_json").join("detail");
         for u in rows.flatten() {
             if !detail.contains(&u) || !basic.contains(&u) {
+                // A discarded UDI-DI (cached detail) is never pushed, so its
+                // missing Basic UDI-DI is not worth a manual download.
+                if detail.contains(&u) && cached_detail_discarded(&detail_dir, &u) {
+                    continue;
+                }
                 uuids.insert(u);
             }
         }
@@ -434,7 +440,7 @@ pub fn run_handoff(data: &Path, srns: &[String], with_urls: bool, log: &dyn Fn(&
     let res = put_list(data, "uuids.txt", &h.uuids);
     match res {
         Ok((n, held)) => log(&format!(
-            "Hand-off: {} UUID(s) without detail/Basic UDI-DI, {n} handed out, {held} held back (handed out < {} h ago) -> {} (urls.txt unchanged)",
+            "Hand-off: {} UUID(s) without detail/Basic UDI-DI, {n} handed out, {held} held back by the Doppel-Download-Sperre (handed out < {} h ago) -> {} (urls.txt unchanged)",
             h.uuids.len(),
             retry_hours(),
             dir.join("uuids.txt").display()

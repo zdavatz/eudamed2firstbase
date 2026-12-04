@@ -269,10 +269,22 @@ pub fn run_download(
         progress,
     );
 
+    // Discarded in EUDAMED (cached detail): never downloaded, converted or
+    // pushed — drop them here so they neither count as changed nor end up in
+    // the hand-off list as "Basic UDI-DI missing".
+    let before = need_download.len();
+    need_download.retain(|u| !cached_detail_discarded(&detail_dir, u));
+    let discarded_skipped = before - need_download.len();
+
     log(&format!(
-        "Version check: {} new/changed, {} unchanged (skipping download)",
+        "Version check: {} new/changed, {} unchanged (skipping download){}",
         need_download.len(),
-        unchanged_skipped
+        unchanged_skipped,
+        if discarded_skipped > 0 {
+            format!(", {} discarded in EUDAMED (ignored)", discarded_skipped)
+        } else {
+            String::new()
+        }
     ));
 
     // --- Step 3: Open download log ---
@@ -2700,6 +2712,22 @@ pub fn basic_covered_by_datalake(basic_body: &str, detail_body: &str) -> bool {
         .is_some_and(|a| !a.is_empty());
     let sterile_false = d.get("sterile").and_then(|x| x.as_bool()) == Some(false);
     class_ok && !spp && !has_cert && sterile_false
+}
+
+/// True when the cached detail of `uuid` says EUDAMED discarded the UDI-DI
+/// (`versionState` = `…-version-status.discarded`). Such a device is never
+/// converted or pushed (v1.0.117), so it must not count as "changed", be
+/// downloaded again or be handed out for a manual Basic UDI-DI download
+/// (05.12.2026: all 21 UUIDs the hand-off kept asking for were discarded).
+/// A cheap substring test guards the full parse.
+pub fn cached_detail_discarded(detail_dir: &Path, uuid: &str) -> bool {
+    let Ok(s) = std::fs::read_to_string(detail_dir.join(format!("{}.json", uuid))) else {
+        return false;
+    };
+    s.contains("version-status.discarded")
+        && crate::api_detail::parse_api_detail(&s)
+            .map(|d| d.is_discarded())
+            .unwrap_or(false)
 }
 
 /// A cached detail/basic file counts only when it starts like a JSON object.

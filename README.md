@@ -831,6 +831,10 @@ Generated via `generate_screenshots_windows.py` (requires Pillow).
 - `qrcode` - QR code generation for in-GUI WhatsApp device pairing
 - `@whiskeysockets/baileys` (Node) - WhatsApp Web protocol client; runs as a subprocess in `whatsapp/`
 
+## v1.0.118 — discarded UDI-DIs are ignored by the download and the hand-off too (05.12.2026)
+
+The v1.0.117 filter sat in the converter only. The nightly still counted a discarded device as "changed" (its Basic UDI-DI is missing) and the hand-off asked the operator to download that Basic UDI-DI by hand — all 21 UUIDs on the list of 03./04.12.2026 were discarded. `cached_detail_discarded` now removes such devices from the change set (`Version check: …, N discarded in EUDAMED (ignored)`) and from `log/handoff/uuids.txt`.
+
 ## v1.0.117 — discarded UDI-DIs are no longer converted or pushed (30.11.2026)
 
 EUDAMED keeps serving the detail of a UDI-DI the manufacturer has **discarded** (`versionState` = `refdata.eudamed-entity-version-status.discarded`, with `discardedDate`), while the public listing drops it. Until v1.0.116 the converter ignored that state, so a device listed and discarded on the same day was pushed to GS1 and stayed in firstbase although EUDAMED no longer has it (Basic UDI-DI 942102849MDCCB8G: 82 base units in firstbase vs 61 in EUDAMED). Every converter path now skips discarded devices (`Skip <uuid>: discarded in EUDAMED (<date>)`) and removes a stale `firstbase_json/<uuid>.json`; the new read-only command `discarded [--csv <out>]` lists all discarded details in the cache with their last Production push. Devices already in firstbase cannot be deleted through the API — their removal is GS1's call.
